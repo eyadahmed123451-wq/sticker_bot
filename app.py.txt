@@ -1,0 +1,233 @@
+import os, re, threading, tempfile, shutil, subprocess, time
+import requests
+from flask import Flask, request, jsonify
+from PIL import Image, ImageDraw, ImageFont
+
+TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
+PHONE_ID = os.environ.get("PHONE_NUMBER_ID", "")
+VERIFY = os.environ.get("VERIFY_TOKEN", "dawsha-bot")
+GRAPH = "https://graph.facebook.com/v20.0"
+PORT = int(os.environ.get("PORT", 7860))
+MAX_BYTES = 500 * 1024
+FFMPEG = os.environ.get("FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+app = Flask(__name__)
+STATE = {}
+SEEN = {}
+
+FONTS = [
+    os.path.join(HERE, "font.ttf"),
+    "font.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+]
+
+
+def _font(size):
+    for p in FONTS:
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
+
+
+def wm_png(text, out_path, size=512):
+    ov = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+    font = _font(20)
+    bb = d.textbbox((0, 0), text, font=font)
+    tw = bb[2] - bb[0]
+    icon, gap = 20, 7
+    total = icon + gap + tw
+    x0 = max(6, (size - total) // 2)
+    y = size - 44
+    cy = y + 10
+    cx = x0 + icon // 2
+    d.ellipse([cx - 10, cy - 10, cx + 10, cy + 10], fill=(37, 211, 102, 150))
+    d.ellipse([cx - 3, cy - 3, cx + 3, cy + 3], fill=(255, 255, 255, 160))
+    try:
+        d.text((x0 + icon + gap + 1, y + 1), text, font=font, fill=(0, 0, 0, 90))
+        d.text((x0 + icon + gap, y), text, font=font, fill=(255, 255, 255, 135))
+    except Exception:
+        d.text((x0 + icon + gap, y), "01080585334", font=font, fill=(255, 255, 255, 135))
+    ov.save(out_path)
+    return out_path
+
+
+def duration(path):
+    out = subprocess.run([FFMPEG, "-i", path], capture_output=True, text=True).stderr
+    for line in out.splitlines():
+        if "Duration:" in line:
+            try:
+                h, m, s = line.split("Duration:")[1].split(",")[0].strip().split(":")
+                return int(h) * 3600 + int(m) * 60 + float(s)
+            except Exception:
+                return 0.0
+    return 0.0
+
+
+def make_sticker(src, out_dir, max_seconds=15, fps=12, watermark=""):
+    out = os.path.join(out_dir, "sticker.webp")
+    is_image = src.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp"))
+    wm = wm_png(watermark, os.path.join(out_dir, "wm.png")) if watermark else None
+
+    if is_image:
+        img = Image.open(src).convert("RGBA")
+        img.thumbnail((512, 512), Image.LANCZOS)
+        canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+        canvas.paste(img, ((512 - img.size[0]) // 2, (512 - img.size[1]) // 2), img)
+        if wm:
+            canvas = Image.alpha_composite(canvas, Image.open(wm).convert("RGBA"))
+        canvas.save(out, "WEBP", quality=90)
+        return out
+
+    dur = duration(src)
+    seconds = max(1.0, min(dur if dur else max_seconds, max_seconds))
+    for q in (60, 45, 30, 15, 0):
+        fc = (
+            "[0:v]scale=512:512:force_original_aspect_ratio=increase,"
+            "crop=512:512,scale=128:128,gblur=sigma=6,scale=512:512:flags=bicubic[bg];"
+            "[0:v]scale=512:512:force_original_aspect_ratio=decrease[fg];"
+            "[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=%d" % fps
+        )
+        cmd = [FFMPEG, "-y", "-t", str(seconds), "-i", src]
+        if wm:
+            cmd += ["-i", wm]
+            fc += ",split[v0][v1];[v0]palettegen=stats_mode=diff[p];[v1][p]paletteuse=dither=bayer:bayer_scale=3[w];[w][1:v]overlay=0:0:format=auto[o]"
+        else:
+            fc += ",split[v0][v1];[v0]palettegen=stats_mode=diff[p];[v1][p]paletteuse=dither=bayer:bayer_scale=3[o]"
+        cmd += ["-filter_complex", fc, "-map", "[o]", "-an",
+                "-c:v", "libwebp_anim", "-lossless", "0", "-q:v", str(q),
+                "-compression_level", "4", "-loop", "0", out]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if os.path.getsize(out) <= MAX_BYTES:
+            break
+    return out
+
+
+def send(payload):
+    r = requests.post("%s/%s/messages" % (GRAPH, PHONE_ID),
+                      headers={"Authorization": "Bearer " + TOKEN},
+                      json=payload, timeout=30)
+    print("send", r.status_code, r.text[:300], flush=True)
+    return r
+
+
+def send_text(chat, body):
+    return send({"messaging_product": "whatsapp", "to": chat,
+                 "type": "text", "text": {"body": body}})
+
+
+def download(media_id, out_dir):
+    r = requests.get("%s/%s" % (GRAPH, media_id),
+                     headers={"Authorization": "Bearer " + TOKEN}, timeout=30)
+    j = r.json()
+    url = j.get("url")
+    if not url:
+        return None
+    mime = j.get("mime_type", "")
+    ext = {"video/mp4": ".mp4", "image/jpeg": ".jpg", "image/png": ".png",
+           "image/webp": ".webp", "audio/ogg": ".ogg", "audio/mpeg": ".mp3"}.get(mime, ".bin")
+    data = requests.get(url, headers={"Authorization": "Bearer " + TOKEN}, timeout=180).content
+    path = os.path.join(out_dir, "src" + ext)
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+
+def upload(path, mime="image/webp"):
+    with open(path, "rb") as f:
+        r = requests.post("%s/%s/media" % (GRAPH, PHONE_ID),
+                          headers={"Authorization": "Bearer " + TOKEN},
+                          files={"file": ("sticker.webp", f, mime)},
+                          data={"messaging_product": "whatsapp", "type": mime},
+                          timeout=120)
+    print("upload", r.status_code, r.text[:300], flush=True)
+    try:
+        return r.json().get("id")
+    except Exception:
+        return None
+
+
+def handle(msg):
+    chat = msg.get("from")
+    mtype = msg.get("type")
+    s = STATE.setdefault(chat, {"max_seconds": 15, "watermark": ""})
+
+    if mtype == "text":
+        body = (msg.get("text", {}).get("body") or "").strip()
+        if body.startswith("/قص"):
+            num = re.findall(r"\d+", body)
+            s["max_seconds"] = int(num[0]) if num else 15
+            send_text(chat, "تمام، هقص على %d ثانية. ابعت الفيديو." % s["max_seconds"])
+            return
+        if body.startswith("/حقوق"):
+            s["watermark"] = body.replace("/حقوق", "").strip()
+            send_text(chat, "تمام، هكتب: %s" % (s["watermark"] or "بدون"))
+            return
+        send_text(chat, "ابعت فيديو أو صورة وأنا أعملك استيكر.\n/قص 10 لتقصير المدة\n/حقوق اسمك")
+        return
+
+    if mtype in ("video", "image", "document"):
+        media_id = (msg.get(mtype) or {}).get("id")
+        if not media_id:
+            return
+        with tempfile.TemporaryDirectory() as td:
+            src = download(media_id, td)
+            if not src:
+                send_text(chat, "مش عارف أنزّل الملف.")
+                return
+            if src.endswith(".bin"):
+                send_text(chat, "الملف ده مش مدعوم. ابعت فيديو أو صورة.")
+                return
+            try:
+                sticker = make_sticker(src, td, max_seconds=s["max_seconds"],
+                                       watermark=s["watermark"])
+            except Exception as e:
+                print("convert error", e, flush=True)
+                send_text(chat, "مش عارف أحوّل الملف ده. جرّب فيديو تاني.")
+                return
+            mid = upload(sticker)
+            if not mid:
+                send_text(chat, "حصلت مشكلة في الرفع. جرّب تاني.")
+                return
+            send({"messaging_product": "whatsapp", "to": chat,
+                  "type": "sticker", "sticker": {"id": mid}})
+        return
+
+    send_text(chat, "ابعت فيديو أو صورة وأنا أعملك استيكر.")
+
+
+@app.get("/")
+def health():
+    return "ok"
+
+
+@app.get("/webhook")
+def verify():
+    if request.args.get("hub.verify_token") == VERIFY:
+        return request.args.get("hub.challenge", "")
+    return "bad token", 403
+
+
+@app.post("/webhook")
+def hook():
+    data = request.get_json(silent=True) or {}
+    for entry in data.get("entry", []):
+        for change in entry.get("changes", []):
+            for msg in (change.get("value", {}) or {}).get("messages", []) or []:
+                mid = msg.get("id")
+                if mid:
+                    if mid in SEEN:
+                        continue
+                    SEEN[mid] = time.time()
+                    if len(SEEN) > 500:
+                        for k, v in list(SEEN.items()):
+                            if time.time() - v > 3600:
+                                SEEN.pop(k, None)
+                threading.Thread(target=handle, args=(msg,), daemon=True).start()
+    return jsonify({"status": "ok"})
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=PORT, threaded=True)
